@@ -1,0 +1,396 @@
+name: Build TV APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Android project
+        run: |
+          M=android/app/src/main
+          J=$M/java/com/menhar/tvplayer
+          mkdir -p $J $M/assets $M/res/drawable
+          cp index.html $M/assets/
+
+          cat > android/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo 'android.useAndroidX=true' > android/gradle.properties
+
+          cat > android/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.menhar.tvplayer'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.menhar.tvplayer'
+              minSdk 21
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            buildTypes { release { signingConfig signingConfigs.debug } }
+            lint { checkReleaseBuilds false }
+          }
+          dependencies {
+            implementation 'androidx.media3:media3-exoplayer:1.4.1'
+            implementation 'androidx.media3:media3-ui:1.4.1'
+          }
+          EOF
+
+          cat > $M/res/drawable/banner.xml <<'EOF'
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+            <item><shape><solid android:color="#101B2D"/><size android:width="320dp" android:height="180dp"/></shape></item>
+            <item android:left="125dp" android:right="125dp" android:top="55dp" android:bottom="55dp">
+              <shape android:shape="oval"><solid android:color="#FFC857"/></shape></item>
+          </layer-list>
+          EOF
+
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+            <uses-feature android:name="android.software.leanback" android:required="false"/>
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+            <application android:label="USB Video Player" android:icon="@drawable/banner"
+                android:banner="@drawable/banner" android:requestLegacyExternalStorage="true"
+                android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:screenOrientation="landscape" android:configChanges="orientation|screenSize|keyboard|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".PlayerActivity" android:screenOrientation="landscape"
+                  android:configChanges="orientation|screenSize|keyboard|keyboardHidden"/>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $J/Files.java <<'EOF'
+          package com.menhar.tvplayer;
+          import java.io.File;
+          import java.util.*;
+
+          class Files {
+            static boolean isVideo(File f) {
+              return f.getName().toLowerCase(Locale.ROOT)
+                .matches(".*\\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|mpeg|mpg|3gp|ts|m2ts)");
+            }
+            static List<File> videos(File dir) {
+              List<File> out = new ArrayList<>();
+              File[] all = dir.listFiles();
+              if (all != null) for (File f : all) if (f.isFile() && isVideo(f)) out.add(f);
+              Collections.sort(out);
+              return out;
+            }
+          }
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.menhar.tvplayer;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.File;
+          import java.util.*;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+            WebView web;
+            SharedPreferences prefs;
+            final BroadcastReceiver usb = new BroadcastReceiver() {
+              public void onReceive(Context c, Intent i) {
+                web.postDelayed(() -> web.evaluateJavascript("refresh()", null), 1000);
+              }
+            };
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              prefs = getSharedPreferences("p", 0);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.addJavascriptInterface(new Bridge(), "N");
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+              web.requestFocus();
+              IntentFilter f = new IntentFilter();
+              f.addAction(Intent.ACTION_MEDIA_MOUNTED);
+              f.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
+              f.addAction(Intent.ACTION_MEDIA_REMOVED);
+              f.addAction(Intent.ACTION_MEDIA_EJECT);
+              f.addDataScheme("file");
+              if (Build.VERSION.SDK_INT >= 33) registerReceiver(usb, f, Context.RECEIVER_EXPORTED);
+              else registerReceiver(usb, f);
+            }
+            protected void onDestroy() { unregisterReceiver(usb); super.onDestroy(); }
+            protected void onResume() { super.onResume(); web.evaluateJavascript("window.refresh&&refresh()", null); }
+            public void onBackPressed() {
+              web.evaluateJavascript("back()", r -> { if (!"true".equals(r)) finish(); });
+            }
+
+            List<File> roots() {
+              LinkedHashSet<File> set = new LinkedHashSet<>();
+              for (File d : getExternalFilesDirs(null))
+                if (d != null) set.add(new File(d.getAbsolutePath().split("/Android/")[0]));
+              File[] st = new File("/storage").listFiles();
+              if (st != null) for (File f : st)
+                if (!f.getName().equals("emulated") && !f.getName().equals("self") && f.canRead()) set.add(f);
+              return new ArrayList<>(set);
+            }
+
+            JSONObject json(File f) throws JSONException {
+              return new JSONObject().put("name", f.getName()).put("path", f.getAbsolutePath())
+                .put("dir", f.isDirectory()).put("size", f.length()).put("date", f.lastModified())
+                .put("pos", prefs.getLong("pos:" + f.getAbsolutePath(), 0));
+            }
+
+            void scan(File dir, JSONArray out, int depth) throws JSONException {
+              File[] all = dir.listFiles();
+              if (all == null || depth > 5) return;
+              for (File f : all) {
+                if (out.length() >= 500 || f.getName().startsWith(".") || f.getName().equals("Android")) continue;
+                if (f.isDirectory()) scan(f, out, depth + 1);
+                else if (Files.isVideo(f)) out.put(json(f));
+              }
+            }
+
+            class Bridge {
+              @JavascriptInterface public boolean allowed() {
+                if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+                if (Build.VERSION.SDK_INT >= 23)
+                  return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+                return true;
+              }
+              @JavascriptInterface public void askPermission() {
+                runOnUiThread(() -> {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                    try {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+                    } catch (Exception e) {
+                      try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
+                      catch (Exception x) { Toast.makeText(MainActivity.this,
+                        "This TV has no permission screen. See README notes (ADB).", Toast.LENGTH_LONG).show(); }
+                    }
+                  } else if (Build.VERSION.SDK_INT >= 23)
+                    requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, 1);
+                });
+              }
+              @JavascriptInterface public String roots() throws JSONException {
+                JSONArray a = new JSONArray();
+                for (File f : MainActivity.this.roots())
+                  a.put(json(f).put("name", f.getPath().contains("emulated") ? "Internal storage" : "USB / drive " + f.getName())
+                    .put("free", f.getUsableSpace()).put("total", f.getTotalSpace()));
+                return a.toString();
+              }
+              @JavascriptInterface public String list(String path) throws JSONException {
+                JSONArray a = new JSONArray();
+                File[] all = new File(path).listFiles();
+                if (all != null) for (File f : all)
+                  if (!f.getName().startsWith(".") && (f.isDirectory() || Files.isVideo(f))) a.put(json(f));
+                return a.toString();
+              }
+              @JavascriptInterface public String all() throws JSONException {
+                JSONArray a = new JSONArray();
+                for (File r : MainActivity.this.roots()) scan(r, a, 0);
+                return a.toString();
+              }
+              @JavascriptInterface public String recent() throws JSONException {
+                JSONArray a = new JSONArray();
+                for (String p : prefs.getString("recent", "").split("\n"))
+                  if (!p.isEmpty() && new File(p).exists()) a.put(json(new File(p)));
+                return a.toString();
+              }
+              @JavascriptInterface public String getPref(String k, String d) { return prefs.getString("s:" + k, d); }
+              @JavascriptInterface public void setPref(String k, String v) { prefs.edit().putString("s:" + k, v).apply(); }
+              @JavascriptInterface public void play(String path) {
+                startActivity(new Intent(MainActivity.this, PlayerActivity.class).putExtra("path", path));
+              }
+            }
+          }
+          EOF
+
+          cat > $J/PlayerActivity.java <<'EOF'
+          package com.menhar.tvplayer;
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.widget.Toast;
+          import androidx.media3.common.*;
+          import androidx.media3.exoplayer.*;
+          import androidx.media3.ui.*;
+          import java.io.File;
+          import java.nio.charset.StandardCharsets;
+          import java.util.*;
+          import java.util.regex.*;
+
+          public class PlayerActivity extends Activity {
+            ExoPlayer player;
+            PlayerView view;
+            SharedPreferences prefs;
+            int resize = 0;
+
+            String pref(String k, String d) { return prefs.getString("s:" + k, d); }
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              prefs = getSharedPreferences("p", 0);
+              view = new PlayerView(this);
+              view.setShowSubtitleButton(true);
+              setContentView(view);
+              player = new ExoPlayer.Builder(this, new DefaultRenderersFactory(this).setEnableDecoderFallback(true))
+                .setSeekBackIncrementMs(10000).setSeekForwardIncrementMs(10000).build();
+              view.setPlayer(player);
+
+              SubtitleView s = view.getSubtitleView();
+              s.setStyle(new CaptionStyleCompat(Color.parseColor(pref("color", "#FFFFFF")),
+                Color.parseColor(pref("bg", "#00000000")), Color.TRANSPARENT,
+                CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, null));
+              s.setFractionalTextSize(Float.parseFloat(pref("size", "0.055")));
+              s.setBottomPaddingFraction(Float.parseFloat(pref("pos", "0.08")));
+              player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, pref("subs", "on").equals("off")).build());
+
+              File file = new File(getIntent().getStringExtra("path"));
+              List<File> videos = Files.videos(file.getParentFile());
+              List<MediaItem> items = new ArrayList<>();
+              for (File v : videos) items.add(item(v));
+              int start = Math.max(0, videos.indexOf(file));
+              player.addListener(new Player.Listener() {
+                public void onPositionDiscontinuity(Player.PositionInfo o, Player.PositionInfo n, int reason) {
+                  if (o.mediaItem != null && o.mediaItemIndex != n.mediaItemIndex)
+                    save(o.mediaItem.mediaId, reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ? 0 : o.positionMs);
+                }
+                public void onMediaItemTransition(MediaItem m, int reason) { if (m != null) remember(m.mediaId); }
+                public void onPlaybackStateChanged(int state) {
+                  if (state == Player.STATE_ENDED) save(player.getCurrentMediaItem().mediaId, 0);
+                }
+                public void onPlayerError(PlaybackException e) {
+                  Toast.makeText(PlayerActivity.this, "Cannot play this file: " + e.getErrorCodeName(), Toast.LENGTH_LONG).show();
+                }
+              });
+              player.setMediaItems(items, start, prefs.getLong("pos:" + file.getAbsolutePath(), 0));
+              player.setPlaybackSpeed(Float.parseFloat(pref("speed", "1")));
+              player.prepare();
+              player.play();
+              remember(file.getAbsolutePath());
+            }
+
+            MediaItem item(File v) {
+              String base = v.getName().substring(0, v.getName().lastIndexOf('.')).toLowerCase(Locale.ROOT);
+              List<MediaItem.SubtitleConfiguration> subs = new ArrayList<>();
+              File[] all = v.getParentFile().listFiles();
+              if (all != null) for (File f : all) {
+                String n = f.getName().toLowerCase(Locale.ROOT);
+                String mime = n.endsWith(".srt") ? MimeTypes.APPLICATION_SUBRIP
+                  : n.endsWith(".vtt") ? MimeTypes.TEXT_VTT
+                  : n.endsWith(".ass") || n.endsWith(".ssa") ? MimeTypes.TEXT_SSA : null;
+                if (mime == null || !n.startsWith(base + ".")) continue;
+                subs.add(new MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(shift(f)))
+                  .setMimeType(mime).setLabel(f.getName())
+                  .setSelectionFlags(subs.isEmpty() ? C.SELECTION_FLAG_DEFAULT : 0).build());
+              }
+              return new MediaItem.Builder().setUri(Uri.fromFile(v)).setMediaId(v.getAbsolutePath())
+                .setSubtitleConfigurations(subs).build();
+            }
+
+            // Subtitle sync: writes a time-shifted copy of SRT/VTT into the cache
+            File shift(File f) {
+              long delay = Long.parseLong(pref("delay", "0"));
+              String n = f.getName().toLowerCase(Locale.ROOT);
+              if (delay == 0 || !(n.endsWith(".srt") || n.endsWith(".vtt"))) return f;
+              try {
+                String text = new String(read(f), StandardCharsets.ISO_8859_1);
+                Matcher m = Pattern.compile("(\\d{2}):(\\d{2}):(\\d{2})([,.])(\\d{3})").matcher(text);
+                StringBuffer out = new StringBuffer();
+                while (m.find()) {
+                  long t = Math.max(0, Long.parseLong(m.group(1)) * 3600000 + Long.parseLong(m.group(2)) * 60000
+                    + Long.parseLong(m.group(3)) * 1000 + Long.parseLong(m.group(5)) + delay);
+                  m.appendReplacement(out, String.format(Locale.ROOT, "%02d:%02d:%02d%s%03d",
+                    t / 3600000, t / 60000 % 60, t / 1000 % 60, m.group(4), t % 1000));
+                }
+                m.appendTail(out);
+                File copy = new File(getCacheDir(), Math.abs(f.getPath().hashCode()) + n.substring(n.length() - 4));
+                try (java.io.FileOutputStream o = new java.io.FileOutputStream(copy)) {
+                  o.write(out.toString().getBytes(StandardCharsets.ISO_8859_1));
+                }
+                return copy;
+              } catch (Exception e) { return f; }
+            }
+            byte[] read(File f) throws java.io.IOException {
+              try (java.io.InputStream in = new java.io.FileInputStream(f);
+                   java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                for (int r; (r = in.read(buf)) > 0; ) o.write(buf, 0, r);
+                return o.toByteArray();
+              }
+            }
+
+            void save(String path, long pos) { prefs.edit().putLong("pos:" + path, pos).apply(); }
+            void remember(String path) {
+              List<String> list = new ArrayList<>(Arrays.asList(prefs.getString("recent", "").split("\n")));
+              list.remove(path);
+              list.add(0, path);
+              if (list.size() > 30) list = list.subList(0, 30);
+              prefs.edit().putString("recent", android.text.TextUtils.join("\n", list)).apply();
+            }
+
+            public boolean dispatchKeyEvent(KeyEvent e) {
+              if (e.getKeyCode() == KeyEvent.KEYCODE_MENU) {
+                if (e.getAction() == KeyEvent.ACTION_UP) {
+                  int[] modes = {AspectRatioFrameLayout.RESIZE_MODE_FIT, AspectRatioFrameLayout.RESIZE_MODE_FILL,
+                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM};
+                  resize = (resize + 1) % 3;
+                  view.setResizeMode(modes[resize]);
+                  Toast.makeText(this, new String[]{"Fit", "Stretch", "Zoom"}[resize], Toast.LENGTH_SHORT).show();
+                }
+                return true;
+              }
+              if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(e);
+              return view.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+            }
+
+            protected void onStop() {
+              super.onStop();
+              if (player.getCurrentMediaItem() != null && player.getPlaybackState() != Player.STATE_ENDED)
+                save(player.getCurrentMediaItem().mediaId, player.getCurrentPosition());
+              player.release();
+              finish();
+            }
+          }
+          EOF
+
+
+      - name: Build APKs
+        run: gradle -p android assembleDebug assembleRelease
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tv-player-apk
+          path: android/app/build/outputs/apk/**/*.apk
